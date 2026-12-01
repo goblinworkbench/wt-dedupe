@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Share identical file extents between Git worktrees on Linux."""
+
+import argparse
+import fcntl
+from fnmatch import fnmatchcase
+import os
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+FIDEDUPERANGE = 0xC0189436
+MIN_SIZE = 4096
+CHUNK = 16 << 20
+
+
+def git(*args, cwd, allowed=(0,)):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    result = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True)
+    if result.returncode not in allowed:
+        raise RuntimeError(os.fsdecode(result.stderr).strip() or "Git command failed")
+    return result.stdout
+
+
+def checkout_root(path):
+    return os.path.realpath(os.fsdecode(git("rev-parse", "--show-toplevel", cwd=path)[:-1]))
+
+
+def main_tree(new):
+    fields = git("worktree", "list", "--porcelain", "-z", cwd=new).split(b"\0")
+    first = fields[:fields.index(b"")]
+    if first and first[0].startswith(b"worktree ") and b"bare" not in first:
+        return os.path.realpath(os.fsdecode(first[0][len(b"worktree "):]))
+    return None
+
+
+def excludes(new):
+    return [
+        os.fsdecode(value)
+        for value in git("config", "--null", "--get-all", "wt-dedupe.exclude",
+                         cwd=new, allowed=(0, 1)).split(b"\0")
+        if value
+    ]
+
+
+def excluded(path, patterns):
+    absolute = os.path.isabs(path)
+    patterns = [pattern for pattern in patterns if os.path.isabs(pattern) == absolute]
+    while path and path != "/":
+        if any(fnmatchcase(path, pattern) for pattern in patterns):
+            return True
+        path = os.path.dirname(path)
+    return False
+
+
+def dedupe_file(src, dst, size):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(src, flags), "rb") as source, \
+            os.fdopen(os.open(dst, flags), "rb") as target:
+        for file in (source, target):
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+                return 0
+        offset = 0
+        while offset < size:
+            count = min(CHUNK, size - offset)
+            buf = bytearray(struct.pack("=QQHHI", offset, count, 1, 0, 0)
+                            + struct.pack("=qQQiI", target.fileno(), offset, 0, 0, 0))
+            try:
+                fcntl.ioctl(source.fileno(), FIDEDUPERANGE, buf)
+            except OSError:
+                break
+            _, _, done, status, _ = struct.unpack_from("=qQQiI", buf, 24)
+            if status != 0 or not done:
+                break
+            offset += done
+        return offset
+
+
+def run(new, main):
+    new = checkout_root(new)
+    main = checkout_root(main) if main else main_tree(new)
+    if main is None:
+        raise ValueError("no main checkout; pass a source checkout explicitly")
+    patterns = excludes(new)
+    if excluded(new, patterns) or excluded(main, patterns):
+        print("skip: excluded checkout")
+        return
+    if new == main or os.stat(new).st_dev != os.stat(main).st_dev:
+        print("skip: checkouts must be distinct and on the same filesystem")
+        return
+
+    start = time.monotonic()
+    tried = shared = skipped = 0
+    for name in git("ls-files", "--deduplicate", "-z", cwd=new).split(b"\0"):
+        rel = os.fsdecode(name)
+        if not rel or excluded(rel, patterns):
+            continue
+        src, dst = os.path.join(main, rel), os.path.join(new, rel)
+        try:
+            source, target = os.lstat(src), os.lstat(dst)
+            if not stat.S_ISREG(source.st_mode) or not stat.S_ISREG(target.st_mode):
+                continue
+            if source.st_size < MIN_SIZE or source.st_size != target.st_size:
+                continue
+            if os.path.realpath(src) != src or os.path.realpath(dst) != dst:
+                continue
+            tried += 1
+            done = dedupe_file(src, dst, source.st_size)
+            shared += done
+            skipped += done != source.st_size
+        except FileNotFoundError:
+            continue
+        except OSError:
+            skipped += 1
+    print(f"{time.strftime('%F %T')} {new} <- {main}: {tried} files tried, "
+          f"{shared} bytes shared, {skipped} differed or failed, "
+          f"{time.monotonic() - start:.1f} s")
+
+
+def hook(prev, _new_head, flag):
+    if not prev or prev.strip("0") or flag != "1":
+        return
+    new = checkout_root(os.getcwd())
+    main = main_tree(new)
+    if not main or main == new:
+        return
+    patterns = excludes(new)
+    if excluded(new, patterns) or excluded(main, patterns):
+        return
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    logdir = os.path.join(cache, "wt-dedupe")
+    os.makedirs(logdir, exist_ok=True)
+    with open(os.path.join(logdir, "log"), "a") as log:
+        subprocess.Popen(["nice", "-n", "19", "ionice", "-c", "3", sys.executable,
+                          "-I", os.path.realpath(__file__), "--run", new, main],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True, cwd="/")
+
+
+def main():
+    manual = sys.argv[1:2] == ["--run"]
+    try:
+        if manual:
+            parser = argparse.ArgumentParser(description=__doc__)
+            parser.add_argument("--run", metavar="NEW_TREE", required=True)
+            parser.add_argument("source", nargs="?", metavar="SOURCE_TREE")
+            args = parser.parse_args()
+            run(args.run, args.source)
+        elif len(sys.argv) == 4 and not sys.argv[1].startswith("-"):
+            hook(*sys.argv[1:])
+        else:
+            print("usage: wt-dedupe --run NEW_TREE [SOURCE_TREE]")
+            return 0 if sys.argv[1:] in ([], ["--help"], ["-h"]) else 2
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"wt-dedupe: {exc}", file=sys.stderr)
+        return 1 if manual else 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

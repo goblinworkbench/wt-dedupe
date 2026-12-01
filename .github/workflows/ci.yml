@@ -1,0 +1,37 @@
+name: Tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  dedupe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        filesystem: [btrfs, xfs]
+    env:
+      FILESYSTEM: ${{ matrix.filesystem }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs xfsprogs e2fsprogs
+      - name: Test on a reflink filesystem
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/worktree.img"
+          mountpoint="$RUNNER_TEMP/worktree-fs"
+          mkdir "$mountpoint"
+          truncate -s 512M "$image"
+          if [[ "$FILESYSTEM" == xfs ]]; then
+            mkfs.xfs -f -m reflink=1 "$image"
+          else
+            mkfs.btrfs -f "$image"
+          fi
+          sudo mount -o loop "$image" "$mountpoint"
+          trap 'sudo umount "$mountpoint"' EXIT
+          sudo chown "$(id -u):$(id -g)" "$mountpoint"
+          TMPDIR="$mountpoint" tests/integration.sh
